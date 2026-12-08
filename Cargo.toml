@@ -1,0 +1,21 @@
+[package]
+name = "appimgr"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita", "x11"] }
+softbuffer = "0.4"
+tiny-skia = "0.11"
+fontdue = "0.9"
+ureq = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
