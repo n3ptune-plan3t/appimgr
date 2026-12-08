@@ -1,0 +1,109 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump applied to the latest v* tag
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      prerelease:
+        description: Mark the release as a pre-release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: Compute next tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: next
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          last=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$last" ]; then
+            # first release: use the version from Cargo.toml
+            next=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)
+          else
+            IFS=. read -r maj min pat <<< "${last#v}"
+            case "$BUMP" in
+              major) maj=$((maj+1)); min=0; pat=0 ;;
+              minor) min=$((min+1)); pat=0 ;;
+              *)     pat=$((pat+1)) ;;
+            esac
+            next="$maj.$min.$pat"
+          fi
+          echo "Next tag: v$next (previous: ${last:-none})"
+          echo "tag=v$next" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: tag
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { name: x86_64,        runner: ubuntu-22.04,     rustflags: "" }
+          - { name: x86_64-znver1, runner: ubuntu-22.04,     rustflags: "-C target-cpu=znver1" }
+          - { name: aarch64,       runner: ubuntu-22.04-arm, rustflags: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+      - name: Build
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/appimgr "dist/appimgr-${{ matrix.name }}-linux"
+          cd dist
+          sha256sum "appimgr-${{ matrix.name }}-linux" > "appimgr-${{ matrix.name }}-linux.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimgr-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Tag and publish
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create release (creates the tag on this commit)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.tag }}
+          PRE: ${{ inputs.prerelease }}
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes)
+          [ "$PRE" = "true" ] && args+=(--prerelease)
+          gh release create "$TAG" "${args[@]}" dist/*
